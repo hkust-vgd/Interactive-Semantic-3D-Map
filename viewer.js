@@ -297,7 +297,7 @@
         depth.fill(-Infinity);
         targets.fill(0);
         const [ox, oy, oz] = view.center;
-        const cutoutRadius = data.highResolution ? 1.2 : 2.15;
+        const cutoutRadius = data.highResolution ? clamp(1.2 * Math.sqrt(12_000 / count), 1.2, 2.2) : 2.15;
         const radius = clamp(Math.round(ratio * (isMap ? 0.94 : cutoutRadius) * Math.sqrt(view.zoom)), 1, 5);
         const step = isMap ? Math.max(1, Math.ceil(count / 350_000)) : 1;
         const pointColors = correctionActive ? corrected.colors : colors;
@@ -341,7 +341,11 @@
     const gpuMap = data.highResolution ? glPoints() : null;
     const drawMap = pointCanvas(scene, gpuMap);
     const drawCutout = pointCanvas(isolated);
-    const pins = data.instances.map((coral, index) => {
+    const pins = [];
+    const transectOrder = [...data.instances.keys()].sort((a, b) =>
+      sourceFrame(data.instances[a]) - sourceFrame(data.instances[b]));
+    for (const index of transectOrder) {
+      const coral = data.instances[index];
       const option = document.createElement('option');
       option.value = String(index);
       option.textContent = `${coral.id} · ${coral.form}`;
@@ -356,8 +360,8 @@
       pin.hidden = true;
       pin.addEventListener('click', () => select(index));
       el('markers').append(pin);
-      return pin;
-    });
+      pins[index] = pin;
+    }
 
     function drawMarkers(map) {
       markerHits = [];
@@ -594,7 +598,8 @@
 
     el('details').hidden = false;
     el('status').hidden = true;
-    el('model').textContent = data.highResolution ? `${data.model} · ${(data.totalPoints || data.count).toLocaleString()} points` : data.model;
+    const pointCount = (data.totalPoints || data.count).toLocaleString();
+    el('model').textContent = `${data.model} · ${pointCount} points · ${pins.length} coral instances`;
     el('density').hidden = !data.tiles;
     colorCorrection.checked = false;
     colorCorrection.disabled = false;
