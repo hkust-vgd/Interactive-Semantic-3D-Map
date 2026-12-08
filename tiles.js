@@ -14,11 +14,11 @@
   };
 
   const scripts = new Map();
-  window.registerCoralTile = (key, contents) => scripts.get(key)?.(contents);
+  window.registerCoralTile = (key, encoded, thumbnails) => scripts.get(key)?.({encoded, thumbnails});
 
-  async function loadTile(key, count) {
+  async function loadBytes(key) {
     const script = document.createElement('script');
-    const encoded = await new Promise((resolve, reject) => {
+    const {encoded, thumbnails} = await new Promise((resolve, reject) => {
       scripts.set(key, resolve);
       script.src = `tiles/${key}.js`;
       script.onerror = () => reject(new Error(`Cannot open tile ${key}`));
@@ -32,19 +32,34 @@
     const compressed = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) compressed[i] = binary.charCodeAt(i);
     const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
-    const bytes = await new Response(stream).arrayBuffer();
+    return {bytes: await new Response(stream).arrayBuffer(), thumbnails};
+  }
+
+  function decodeColors(colors) {
+    for (let i = 3; i < colors.length; i++) colors[i] += colors[i - 3];
+    return colors;
+  }
+
+  async function loadTile(key, count) {
+    const {bytes} = await loadBytes(key);
     if (bytes.byteLength !== count * 9) throw new Error(`Partial tile ${key}`);
     const encodedPositions = new DataView(bytes, 0, count * 6);
     const positions = new Uint16Array(count * 3);
-    const colors = new Uint8Array(bytes, count * 6, count * 3);
     for (let i = 0; i < positions.length; i++) {
       positions[i] = encodedPositions.getUint16(i * 2, true) + (positions[i - 3] || 0);
-      colors[i] += colors[i - 3] || 0;
     }
+    const colors = decodeColors(new Uint8Array(bytes, count * 6, count * 3));
     return {positions, colors};
   }
 
-  window.createCoralTiles = (data, createCloud, disposeCloud, redraw) => {
+  async function loadCorrectedColors(key, count) {
+    const {bytes, thumbnails} = await loadBytes(`slurpp/${key}`);
+    if (bytes.byteLength !== count * 3) throw new Error(`Incomplete SLURPP colors for ${key}`);
+    return {colors: decodeColors(new Uint8Array(bytes)), thumbnails};
+  }
+  window.loadCorrectedColors = loadCorrectedColors;
+
+  window.createCoralTiles = (data, createCloud, setCorrectedColors, disposeCloud, redraw) => {
     const detailLimit = data.sectionPointLimit ?? 14_000_000;
     const cacheLimit = data.sectionPointLimit ? detailLimit * 2 : 20_000_000;
     const parallelLoads = 3;
@@ -54,9 +69,12 @@
     let cachePoints = 0;
     let requested = [];
     let wanted = new Set();
+    let correctionRequested = false;
     const cache = new Map();
     const pending = new Set();
     const failed = new Set();
+    const pendingColors = new Set();
+    const failedColors = new Set();
     const tiles = data.tiles.map(tile => ({...tile,
       mid: tile.low.map((v, i) => (v + tile.high[i]) * 0.5),
       half: tile.low.map((v, i) => (tile.high[i] - v) * 0.5),
@@ -105,6 +123,21 @@
       }
     }
 
+    function loadCorrection(key, count, cloud) {
+      if (!cloud || cloud.correctedRgb || pendingColors.has(key) || failedColors.has(key)) return;
+      pendingColors.add(key);
+      loadCorrectedColors(key, count).then(({colors}) => {
+        const current = key === 'overview' ? overview : cache.get(key)?.cloud;
+        if (current === cloud) setCorrectedColors(cloud, colors);
+      }).catch(error => {
+        failedColors.add(key);
+        console.warn(error.message);
+      }).finally(() => {
+        pendingColors.delete(key);
+        redraw('map');
+      });
+    }
+
     function visibleTiles(view, axes, width, height, scale, cx, cy) {
       const [right, up] = axes;
       const axisDots = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -121,7 +154,7 @@
       });
     }
 
-    return (view, axes, width, height, scale, cx, cy) => {
+    return (view, axes, width, height, scale, cx, cy, wantCorrection, inspectorReady) => {
       clock++;
       const visible = visibleTiles(view, axes, width, height, scale, cx, cy);
       requested = [];
@@ -137,15 +170,28 @@
       wanted = new Set(requested.map(tile => tile.key));
       prune();
       pump();
+      if (wantCorrection) {
+        if (!correctionRequested) failedColors.clear();
+        loadCorrection('overview', data.overview.count, overview);
+        for (const tile of requested) {
+          if (pendingColors.size >= parallelLoads) break;
+          loadCorrection(tile.key, tile.count, cache.get(tile.key)?.cloud);
+        }
+      }
+      const corrected = Boolean(wantCorrection && inspectorReady && overview?.correctedRgb);
+      const correctionFailed = wantCorrection && (overviewFailed || failedColors.has('overview'));
+      correctionRequested = wantCorrection && !correctionFailed;
 
       const draws = [];
       let fullCount = 0;
       let totalCount = 0;
       let fullPending = false;
       let missingOverview = false;
+      let failedDetail = false;
       for (const {tile} of visible) {
-        const detail = wanted.has(tile.key) ? cache.get(tile.key) : null;
-        if (detail) {
+        const wantsDetail = wanted.has(tile.key);
+        const detail = wantsDetail ? cache.get(tile.key) : null;
+        if (detail && (!corrected || detail.cloud.correctedRgb)) {
           detail.used = clock;
           draws.push({cloud: detail.cloud, start: 0, count: tile.count, detail: true});
           fullCount += tile.count;
@@ -161,14 +207,16 @@
         } else {
           missingOverview = true;
         }
-        if (!detail && wanted.has(tile.key) && !failed.has(tile.key)) fullPending = true;
+        if (wantsDetail && (!detail || (corrected && !detail.cloud.correctedRgb))) {
+          if (failed.has(tile.key) || (corrected && failedColors.has(tile.key))) failedDetail = true;
+          else fullPending = true;
+        }
       }
-      const failedDetail = requested.some(tile => failed.has(tile.key));
       const status = fullPending ? 'Loading full detail…' : failedDetail ? 'Some detail tiles could not be opened'
         : overviewFailed ? 'Extract the entire ZIP to open every tile' : missingOverview ? 'Loading overview…'
         : fullCount && requested.length === visible.length ? 'Full detail in view'
         : fullCount ? 'Full detail near the view center' : 'Overview';
-      return {draws, totalCount, fullCount, status, missingOverview};
+      return {draws, totalCount, status, missingOverview, corrected, correctionFailed};
     };
   };
 })();
