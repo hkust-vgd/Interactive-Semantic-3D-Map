@@ -16,11 +16,11 @@
   const scripts = new Map();
   window.registerCoralTile = (key, encoded, metadata) => scripts.get(key)?.({encoded, metadata});
 
-  async function loadBytes(key) {
+  async function loadBytes(key, revision = '') {
     const script = document.createElement('script');
     const {encoded, metadata} = await new Promise((resolve, reject) => {
       scripts.set(key, resolve);
-      script.src = `tiles/${key}.js`;
+      script.src = `tiles/${key}.js${revision}`;
       script.onerror = () => reject(new Error(`Cannot open tile ${key}`));
       script.onload = () => reject(new Error(`No points in tile ${key}`));
       document.head.append(script);
@@ -58,7 +58,7 @@
     return {colors: decodeColors(new Uint8Array(bytes)), thumbnails};
   }
   window.loadCorrectedColors = loadCorrectedColors;
-  window.loadCoralSplatData = () => loadBytes('splats');
+  window.loadCoralSplatData = (key = 'splats') => loadBytes(key, '?v=3');
 
   window.createCoralTiles = (data, createCloud, setCorrectedColors, disposeCloud, redraw) => {
     const detailLimit = data.sectionPointLimit ?? 14_000_000;

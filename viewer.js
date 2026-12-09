@@ -204,8 +204,8 @@
         cloud.correctedRgb = upload(rgb);
       }
 
-      function drawCloud(cloud, start, count, useCorrected = false) {
-        gl.uniform3fv(uniform.pointOffset, cloud.offset);
+      function drawCloud(cloud, start, count, useCorrected = false, offset = cloud.offset) {
+        gl.uniform3fv(uniform.pointOffset, offset);
         gl.uniform3fv(uniform.pointStep, cloud.step);
         const rgb = useCorrected ? cloud.correctedRgb : cloud.rgb;
         for (const [where, buffer, size, type, normalized] of [
@@ -226,7 +226,7 @@
 
       const base = createCloud(positions, colors, ids);
       const tiles = data.tiles ? window.createCoralTiles(data, createCloud, setCorrectedColors, disposeCloud, redraw) : null;
-      return (width, height, ratio, view, axes, scale, cx, cy, palette, pickOnly = false) => {
+      return (width, height, ratio, view, axes, scale, cx, cy, palette, splatFrame = null) => {
         if (gl.isContextLost()) return null;
         if (surface.width !== width || surface.height !== height) {
           surface.width = width;
@@ -247,13 +247,21 @@
           gl.uniform1i(uniform.picking, 1);
           gl.uniform1f(uniform.diameter, diameter);
           gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-          drawCloud(base, 0, base.count);
+          if (splatFrame?.markerCenters?.length === data.instances.length) {
+            data.instances.forEach((coral, index) => {
+              const anchor = splatFrame.markerCenters[index];
+              const offset = anchor.map((value, axis) => value - coral.center[axis]);
+              drawCloud(base, coral.start, coral.count, false, offset);
+            });
+          } else {
+            drawCloud(base, 0, base.count);
+          }
           gl.readPixels(u, height - 1 - v, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
           gl.uniform1i(uniform.picking, 0);
           return pixel[3] ? pixel[0] : 0;
         }
 
-        if (pickOnly) return {hit};
+        if (splatFrame) return {hit};
         gl.uniform1f(uniform.diameter, diameter);
         gl.uniform1i(uniform.picking, 0);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -317,7 +325,7 @@
           const u = Math.round(x * ratio);
           const v = Math.round(y * ratio);
           if (u < 0 || u >= width || v < 0 || v >= height) return 0;
-          if (splatFrame) return gpu?.(width, height, ratio, view, axes, scale, cx, cy, palette, true)?.hit(u, v) ?? 0;
+          if (splatFrame) return gpu?.(width, height, ratio, view, axes, scale, cx, cy, palette, splatFrame)?.hit(u, v) ?? 0;
           return glFrame ? glFrame.hit(u, v) : targets[v * width + u];
         };
         if (frame) {
@@ -325,7 +333,7 @@
           if (canvas.height !== height) canvas.height = height;
           ctx.clearRect(0, 0, width, height);
           ctx.drawImage(frame.surface, 0, 0);
-          return {ctx, ratio, project, hit};
+          return {ctx, ratio, project, hit, markerCenters: frame.markerCenters};
         }
         if (!image || image.width !== width || image.height !== height) {
           canvas.width = width;
@@ -423,7 +431,7 @@
       ctx.lineCap = 'round';
       const order = [selected, ...data.instances.keys()].filter((id, i) => i === 0 || id !== selected);
       for (const i of order) {
-        const [px, py] = project(data.instances[i].center);
+        const [px, py] = project(map.markerCenters?.[i] ?? data.instances[i].center);
         if (px < 5 || px > width - 5 || py < 5 || py > height - 5) continue;
         const spot = offsets.map(([dx, dy]) => [px + dx, py + dy]).find(([x, y]) =>
           x > pinWidth / 2 + 6 && x < width - pinWidth / 2 - 6 &&
@@ -667,7 +675,7 @@
       chooseView(true);
       try {
         if (!splats && !splatLoad) {
-          splatLoad = window.createCoralSplats().then(renderer => { splats = renderer; })
+          splatLoad = window.createCoralSplats(() => redraw('map')).then(renderer => { splats = renderer; })
             .finally(() => { splatLoad = null; });
         }
         await Promise.all([splatLoad, loadInspector()]);

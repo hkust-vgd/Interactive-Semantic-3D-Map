@@ -1,6 +1,8 @@
 /* Orthographic Gaussian rendering in the coral point map's coordinates. */
 (() => {
   'use strict';
+  const recordSize = 20;
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
   const vertex = `#version 300 es
     in vec3 packedPosition, packedScale;
@@ -97,15 +99,135 @@
     };
   }
 
-  window.createCoralSplats = async () => {
+  function chunkData(bytes, start, count, low, step) {
+    const integerPositions = new Uint16Array(bytes, start * recordSize, count * 10);
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      for (let axis = 0; axis < 3; axis++) {
+        positions[3 * i + axis] = low[axis] + integerPositions[10 * i + axis] * step[axis];
+      }
+    }
+    return {records: new Uint32Array(bytes, start * recordSize, count * 5), positions, count};
+  }
+
+  function streamDetail(bytes, metadata, redraw) {
+    const {positionLow, positionStep, radius} = metadata;
+    const mobile = matchMedia('(pointer: coarse)').matches;
+    const detailLimit = mobile ? 580_000 : 870_000;
+    const cacheLimit = mobile ? 980_000 : 1_600_000;
+    const cache = new Map();
+    const pending = new Set();
+    const failed = new Set();
+    let active = [];
+    let batch;
+    const sections = metadata.sections.map(section => {
+      const {low, high, overviewStart, overviewCount} = section;
+      if (!Number.isInteger(overviewStart) || !Number.isInteger(overviewCount) || overviewCount < 1 ||
+          overviewStart < 0 || overviewStart + overviewCount > metadata.count) {
+        throw new Error('Invalid Gaussian section index');
+      }
+      return {
+        ...section,
+        midpoint: low.map((x, i) => (x + high[i]) / 2),
+        half: low.map((x, i) => (high[i] - x) / 2),
+        overview: chunkData(bytes, overviewStart, overviewCount, positionLow, positionStep),
+      };
+    });
+
+    function load(section) {
+      const key = section.key;
+      pending.add(key);
+      window.loadCoralSplatData(key).then(({bytes, metadata}) => {
+        if (metadata?.count !== section.count || bytes.byteLength !== section.count * recordSize) {
+          throw new Error(`Incomplete Gaussian section ${key}`);
+        }
+        cache.set(key, chunkData(bytes, 0, section.count, positionLow, positionStep));
+      }).catch(error => {
+        failed.add(key);
+        console.warn(error.message);
+      }).finally(() => {
+        pending.delete(key);
+        redraw();
+      });
+    }
+
+    function assemble(sources) {
+      if (batch && sources.length === active.length && sources.every((source, index) => source === active[index])) {
+        return batch;
+      }
+      const count = sources.reduce((total, source) => total + source.count, 0);
+      const records = new Uint32Array(count * 5);
+      const positions = new Float32Array(count * 3);
+      let start = 0;
+      for (const source of sources) {
+        records.set(source.records, start * 5);
+        positions.set(source.positions, start * 3);
+        start += source.count;
+      }
+      active = sources;
+      batch = {count, records, positions, byDepth: sortBackToFront(positions, count)};
+      return batch;
+    }
+
+    return (right, up, minX, maxX, minY, maxY) => {
+      const absRight = right.map(Math.abs);
+      const absUp = up.map(Math.abs);
+      const centerX = (minX + maxX) / 2;
+      const centerY = (minY + maxY) / 2;
+      const visible = [];
+      for (const section of sections) {
+        const x = dot(section.midpoint, right);
+        const y = dot(section.midpoint, up);
+        const rx = dot(section.half, absRight);
+        const ry = dot(section.half, absUp);
+        if (x + rx < minX || x - rx > maxX || y + ry < minY || y - ry > maxY) continue;
+        visible.push({section, distance: Math.hypot(x - centerX, y - centerY)});
+      }
+      const wanted = new Set();
+      if (maxX - minX < 11 + 2 * radius) {
+        let total = 0;
+        for (const {section} of [...visible].sort((a, b) => a.distance - b.distance)) {
+          if (total + section.count > detailLimit && total > 0) continue;
+          total += section.count;
+          wanted.add(section.key);
+          if (cache.has(section.key)) {
+            const current = cache.get(section.key);
+            cache.delete(section.key);
+            cache.set(section.key, current);
+          } else if (pending.size < 2 && !pending.has(section.key) && !failed.has(section.key)) {
+            load(section);
+          }
+        }
+      }
+      for (const key of failed) {
+        if (!wanted.has(key)) failed.delete(key);
+      }
+      let cached = [...cache.values()].reduce((total, entry) => total + entry.count, 0);
+      for (const [key, entry] of cache) {
+        if (cached <= cacheLimit) break;
+        if (wanted.has(key)) continue;
+        cache.delete(key);
+        cached -= entry.count;
+      }
+      const sources = visible.map(({section}) =>
+        (wanted.has(section.key) ? cache.get(section.key) : null) ?? section.overview);
+      const missing = [...wanted].filter(key => !cache.has(key));
+      const status = missing.some(key => !failed.has(key)) ? 'Loading splat detail…'
+        : missing.length ? 'Some splat detail could not be loaded'
+        : wanted.size ? 'Splat detail' : 'Splat overview';
+      return {batch: assemble(sources), status};
+    };
+  }
+
+  window.createCoralSplats = async redraw => {
     const surface = document.createElement('canvas');
     const gl = surface.getContext('webgl2', {antialias: false, preserveDrawingBuffer: true});
     if (!gl) throw new Error('Splats require WebGL 2');
     const program = link(gl);
     const {bytes, metadata} = await window.loadCoralSplatData();
     const {count, positionLow, positionStep, logScaleLow, logScaleStep, radius} = metadata;
-    const recordSize = 20;
-    if (!Number.isInteger(count) || count <= 0 || bytes.byteLength !== count * recordSize) {
+    if (!Number.isInteger(count) || count <= 0 || bytes.byteLength !== count * recordSize ||
+        !metadata.sections?.length) {
       throw new Error('Incomplete Gaussian splat data');
     }
     gl.useProgram(program);
@@ -136,18 +258,8 @@
       gl.vertexAttribDivisor(attribute, 1);
     }
 
-    const integerPositions = new Uint16Array(bytes);
-    const positions = new Float32Array(count * 3);
-    for (let i = 0; i < count; i++) {
-      for (let axis = 0; axis < 3; axis++) {
-        positions[3 * i + axis] = positionLow[axis] + integerPositions[10 * i + axis] * positionStep[axis];
-      }
-    }
-    const records = new Uint32Array(bytes);
-    const visible = new Uint32Array(records.length);
-    const byDepth = sortBackToFront(positions, count);
-    const status = `${count.toLocaleString()} Gaussian splats · SLURPP colors`;
-    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const tiling = streamDetail(bytes, metadata, redraw);
+    let visible = new Uint32Array(0);
 
     return (width, height, center, axes, scale, cx, cy) => {
       if (gl.isContextLost()) return null;
@@ -161,6 +273,9 @@
       const maxX = minX + width / scale + 2 * margin;
       const minY = dot(center, up) - (height - cy) / scale - margin;
       const maxY = minY + height / scale + 2 * margin;
+      const {batch, status} = tiling(right, up, minX, maxX, minY, maxY);
+      const {count, records, positions, byDepth} = batch;
+      if (visible.length < records.length) visible = new Uint32Array(records.length);
       const [rx, ry, rz] = right;
       const [ux, uy, uz] = up;
       const sorted = byDepth(front);
@@ -185,7 +300,8 @@
       gl.uniform1f(uniforms.pixelsPerUnit, scale);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, cursor / 5);
-      return {surface, status};
+      return {surface, markerCenters: metadata.markerCenters,
+        status: `${status} · ${(cursor / 5).toLocaleString()} Gaussian splats in view · SLURPP colors`};
     };
   };
 })();
