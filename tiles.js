@@ -14,11 +14,11 @@
   };
 
   const scripts = new Map();
-  window.registerCoralTile = (key, encoded, thumbnails) => scripts.get(key)?.({encoded, thumbnails});
+  window.registerCoralTile = (key, encoded, metadata) => scripts.get(key)?.({encoded, metadata});
 
   async function loadBytes(key) {
     const script = document.createElement('script');
-    const {encoded, thumbnails} = await new Promise((resolve, reject) => {
+    const {encoded, metadata} = await new Promise((resolve, reject) => {
       scripts.set(key, resolve);
       script.src = `tiles/${key}.js`;
       script.onerror = () => reject(new Error(`Cannot open tile ${key}`));
@@ -32,7 +32,7 @@
     const compressed = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) compressed[i] = binary.charCodeAt(i);
     const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'));
-    return {bytes: await new Response(stream).arrayBuffer(), thumbnails};
+    return {bytes: await new Response(stream).arrayBuffer(), metadata};
   }
 
   function decodeColors(colors) {
@@ -53,11 +53,12 @@
   }
 
   async function loadCorrectedColors(key, count) {
-    const {bytes, thumbnails} = await loadBytes(`slurpp/${key}`);
+    const {bytes, metadata: thumbnails} = await loadBytes(`slurpp/${key}`);
     if (bytes.byteLength !== count * 3) throw new Error(`Incomplete SLURPP colors for ${key}`);
     return {colors: decodeColors(new Uint8Array(bytes)), thumbnails};
   }
   window.loadCorrectedColors = loadCorrectedColors;
+  window.loadCoralSplatData = () => loadBytes('splats');
 
   window.createCoralTiles = (data, createCloud, setCorrectedColors, disposeCloud, redraw) => {
     const detailLimit = data.sectionPointLimit ?? 14_000_000;

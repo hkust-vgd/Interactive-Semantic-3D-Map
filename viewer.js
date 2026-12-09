@@ -7,6 +7,8 @@
   const selector = el('select');
   const slider = el('transect');
   const colorCorrection = el('color-correction');
+  const pointMode = el('point-mode');
+  const splatMode = el('splat-mode');
   const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
@@ -44,8 +46,13 @@
     let hitAt = () => 0;
     let corrected;
     let correctionActive = false;
-    let correctionPending = false;
+    let pointCorrection = false;
+    let inspectorLoad;
     let colorError = '';
+    let showSplats = false;
+    let splats;
+    let splatLoad;
+    let splatError = '';
 
     const scratch = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
     const colorProbe = document.createElement('span');
@@ -77,13 +84,37 @@
     }
 
     function stopCorrection() {
-      colorCorrection.checked = false;
+      pointCorrection = false;
+      colorCorrection.checked = showSplats;
       colorError = 'SLURPP colors could not be opened';
     }
 
-    function updateDensity(status) {
-      const message = colorError || (colorCorrection.checked && !correctionActive ? 'Applying SLURPP colors…' : status);
+    function updateDensity(status, splatFrame) {
+      let message = status;
+      if (!splatFrame) {
+        if (showSplats) message = 'Loading Gaussian splats…';
+        else message = splatError || colorError || (pointCorrection && !correctionActive ? 'Applying SLURPP colors…' : status);
+      }
       if (el('density').textContent !== message) el('density').textContent = message;
+    }
+
+    function loadInspector() {
+      if (corrected) return Promise.resolve();
+      inspectorLoad ??= window.loadCorrectedColors('inspector', data.count).then(result => {
+        if (result.thumbnails?.length !== data.instances.length) throw new Error('Incomplete SLURPP source crops');
+        corrected = result;
+      }).finally(() => { inspectorLoad = null; });
+      return inspectorLoad;
+    }
+
+    function chooseView(useSplats, message = '') {
+      showSplats = useSplats;
+      splatError = message;
+      splatMode.setAttribute('aria-pressed', String(useSplats));
+      pointMode.setAttribute('aria-pressed', String(!useSplats));
+      colorCorrection.disabled = useSplats;
+      colorCorrection.checked = useSplats || pointCorrection;
+      redraw('map');
     }
 
     function cameraAxes(view) {
@@ -195,7 +226,7 @@
 
       const base = createCloud(positions, colors, ids);
       const tiles = data.tiles ? window.createCoralTiles(data, createCloud, setCorrectedColors, disposeCloud, redraw) : null;
-      return (width, height, ratio, view, axes, scale, cx, cy, palette) => {
+      return (width, height, ratio, view, axes, scale, cx, cy, palette, pickOnly = false) => {
         if (gl.isContextLost()) return null;
         if (surface.width !== width || surface.height !== height) {
           surface.width = width;
@@ -209,13 +240,26 @@
         gl.uniform3f(uniform.accent, palette.rgb[0] / 255, palette.rgb[1] / 255, palette.rgb[2] / 255);
         gl.uniform4f(uniform.screen, 2 * scale / width, 2 * scale / height, 2 * cx / width - 1, 1 - 2 * cy / height);
         const diameter = clamp(1.45 * ratio * Math.sqrt(view.zoom), 1, 6);
-        gl.uniform1f(uniform.diameter, diameter);
         gl.uniform1f(uniform.highlighted, selected + 1);
+
+        function hit(u, v) {
+          const pixel = new Uint8Array(4);
+          gl.uniform1i(uniform.picking, 1);
+          gl.uniform1f(uniform.diameter, diameter);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          drawCloud(base, 0, base.count);
+          gl.readPixels(u, height - 1 - v, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          gl.uniform1i(uniform.picking, 0);
+          return pixel[3] ? pixel[0] : 0;
+        }
+
+        if (pickOnly) return {hit};
+        gl.uniform1f(uniform.diameter, diameter);
         gl.uniform1i(uniform.picking, 0);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        const plan = tiles?.(view, axes, width, height, scale, cx, cy, colorCorrection.checked, Boolean(corrected));
+        const plan = tiles?.(view, axes, width, height, scale, cx, cy, pointCorrection, Boolean(corrected));
         if (plan?.correctionFailed) stopCorrection();
-        const useCorrected = plan?.corrected ?? Boolean(colorCorrection.checked && corrected);
+        const useCorrected = plan?.corrected ?? Boolean(pointCorrection && corrected);
         if (useCorrected && !base.correctedRgb) setCorrectedColors(base, corrected.colors);
         let status = '';
         if (plan) {
@@ -232,21 +276,7 @@
         } else {
           drawCloud(base, 0, base.count, useCorrected);
         }
-        return {
-          surface,
-          corrected: useCorrected,
-          status,
-          hit(u, v) {
-            const pixel = new Uint8Array(4);
-            gl.uniform1i(uniform.picking, 1);
-            gl.uniform1f(uniform.diameter, diameter);
-            gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-            drawCloud(base, 0, base.count);
-            gl.readPixels(u, height - 1 - v, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
-            gl.uniform1i(uniform.picking, 0);
-            return pixel[3] ? pixel[0] : 0;
-          },
-        };
+        return {surface, corrected: useCorrected, status, hit};
       };
     }
 
@@ -260,7 +290,8 @@
         const ratio = Math.min(window.devicePixelRatio || 1, data.highResolution ? 3 : 1.6);
         const width = Math.max(1, Math.round(bounds.width * ratio));
         const height = Math.max(1, Math.round(bounds.height * ratio));
-        const [right, up, front] = cameraAxes(view);
+        const axes = cameraAxes(view);
+        const [right, up, front] = axes;
         const scale = Math.min(width / Math.max(view.fit[0], 0.01), height / Math.max(view.fit[1], 0.01)) * view.zoom / 1.13;
         const cx = width / 2 + view.x * ratio;
         const cy = height / 2 + view.y * ratio;
@@ -268,22 +299,32 @@
           const q = p.map((v, i) => v - view.center[i]);
           return [(cx + scale * dot(q, right)) / ratio, (cy - scale * dot(q, up)) / ratio];
         };
-        const glFrame = gpu?.(width, height, ratio, view, [right, up, front], scale, cx, cy, palette);
+        let splatFrame;
+        if (isMap && showSplats && splats && corrected) {
+          splatFrame = splats(width, height, view.center, axes, scale, cx, cy);
+          if (!splatFrame) {
+            splats = null;
+            chooseView(false, 'Splats could not be rendered. Try switching back to Splats.');
+          }
+        }
+        const glFrame = splatFrame ? null : gpu?.(width, height, ratio, view, axes, scale, cx, cy, palette);
+        const frame = splatFrame ?? glFrame;
         if (isMap) {
-          updateCorrection(glFrame?.corrected ?? Boolean(colorCorrection.checked && corrected));
-          updateDensity(glFrame?.status ?? 'Overview · WebGL is required for tiled detail');
+          updateCorrection(Boolean(splatFrame) || (glFrame?.corrected ?? Boolean(pointCorrection && corrected)));
+          updateDensity(frame?.status ?? 'Overview · WebGL is required for tiled detail', splatFrame);
         }
         const hit = (x, y) => {
           const u = Math.round(x * ratio);
           const v = Math.round(y * ratio);
           if (u < 0 || u >= width || v < 0 || v >= height) return 0;
+          if (splatFrame) return gpu?.(width, height, ratio, view, axes, scale, cx, cy, palette, true)?.hit(u, v) ?? 0;
           return glFrame ? glFrame.hit(u, v) : targets[v * width + u];
         };
-        if (glFrame) {
+        if (frame) {
           if (canvas.width !== width) canvas.width = width;
           if (canvas.height !== height) canvas.height = height;
           ctx.clearRect(0, 0, width, height);
-          ctx.drawImage(glFrame.surface, 0, 0);
+          ctx.drawImage(frame.surface, 0, 0);
           return {ctx, ratio, project, hit};
         }
         if (!image || image.width !== width || image.height !== height) {
@@ -604,19 +645,38 @@
     colorCorrection.checked = false;
     colorCorrection.disabled = false;
     colorCorrection.addEventListener('change', async () => {
+      pointCorrection = colorCorrection.checked;
       colorError = '';
+      splatError = '';
       redraw('map');
-      if (!colorCorrection.checked || corrected || correctionPending) return;
-      correctionPending = true;
+      if (!pointCorrection || corrected) return;
       try {
-        const result = await window.loadCorrectedColors('inspector', data.count);
-        if (result.thumbnails?.length !== data.instances.length) throw new Error('Incomplete SLURPP source crops');
-        corrected = result;
+        await loadInspector();
       } catch (error) {
-        if (colorCorrection.checked) stopCorrection();
+        if (pointCorrection) stopCorrection();
         console.warn(error.message);
       } finally {
-        correctionPending = false;
+        redraw('map');
+      }
+    });
+    pointMode.disabled = false;
+    splatMode.disabled = false;
+    pointMode.addEventListener('click', () => chooseView(false));
+    splatMode.addEventListener('click', async () => {
+      if (showSplats) return;
+      chooseView(true);
+      try {
+        if (!splats && !splatLoad) {
+          splatLoad = window.createCoralSplats().then(renderer => { splats = renderer; })
+            .finally(() => { splatLoad = null; });
+        }
+        await Promise.all([splatLoad, loadInspector()]);
+      } catch (error) {
+        const message = error.message === 'Splats require WebGL 2' ? error.message
+          : 'Gaussian splats could not be opened.';
+        if (showSplats) chooseView(false, message);
+        console.warn(error.message);
+      } finally {
         redraw('map');
       }
     });

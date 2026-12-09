@@ -1511,9 +1511,10 @@ svg.lucide {
 
 html>body{padding:0}
 html>body {margin:0;padding:1rem}</style>
-<script src="tiles.js" defer></script>
+<script src="tiles.js?v=2" defer></script>
 <script src="corals.js" defer></script>
-<script src="viewer.js" defer></script>
+<script src="splats.js" defer></script>
+<script src="viewer.js?v=2" defer></script>
 </head>
 <body>
 <div id="alex-taiwan-coral-map">
@@ -1522,10 +1523,16 @@ html>body {margin:0;padding:1rem}</style>
       <h2>Alex Taiwan coral map</h2>
       <p class="text-small text-muted" id="coral-map-model"></p>
     </div>
-    <label class="form-check form-switch">
-      <input class="form-check-input" id="coral-map-color-correction" type="checkbox" role="switch" disabled>
-      <span class="form-check-label">SLURPP color correction</span>
-    </label>
+    <div class="coral-display-options">
+      <div class="coral-view-buttons" role="group" aria-label="Map view">
+        <button class="btn btn-sm" id="coral-map-point-mode" type="button" aria-pressed="true" disabled>Point cloud</button>
+        <button class="btn btn-sm" id="coral-map-splat-mode" type="button" aria-pressed="false" disabled>Splats</button>
+      </div>
+      <label class="form-check form-switch">
+        <input class="form-check-input" id="coral-map-color-correction" type="checkbox" role="switch" disabled>
+        <span class="form-check-label">SLURPP color correction</span>
+      </label>
+    </div>
   </header>
   <div class="coral-layout">
     <section aria-label="Reconstructed reef">
@@ -1584,7 +1591,14 @@ html>body {margin:0;padding:1rem}</style>
     gap: 0.35rem 1rem;
     margin-bottom: calc(var(--font-size-base) * 0.65);
   }
-  #alex-taiwan-coral-map .coral-heading .form-check {flex: none;}
+  #alex-taiwan-coral-map .coral-display-options,
+  #alex-taiwan-coral-map .coral-view-buttons {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  #alex-taiwan-coral-map .coral-display-options {flex-wrap: wrap; column-gap: 1rem;}
+  #alex-taiwan-coral-map .coral-display-options .form-check {margin: 0; flex: none;}
   #alex-taiwan-coral-map .coral-layout {
     display: grid;
     grid-template-columns: minmax(0, 2.45fr) minmax(0, 1fr);
