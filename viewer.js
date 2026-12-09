@@ -8,7 +8,12 @@
   const slider = el('transect');
   const colorCorrection = el('color-correction');
   const pointMode = el('point-mode');
-  const splatMode = el('splat-mode');
+  const alternateViews = {
+    splats: {button: el('splat-mode'), create: window.createCoralSplats, loading: 'Loading Gaussian splats…',
+      openError: 'Gaussian splats could not be opened.'},
+    mesh: {button: el('mesh-mode'), create: window.createCoralMesh, loading: 'Loading reef mesh…',
+      openError: 'The reef mesh could not be opened.'},
+  };
   const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
@@ -49,10 +54,8 @@
     let pointCorrection = false;
     let inspectorLoad;
     let colorError = '';
-    let showSplats = false;
-    let splats;
-    let splatLoad;
-    let splatError = '';
+    let viewMode = 'points';
+    let viewError = '';
 
     const scratch = document.createElement('canvas').getContext('2d', {willReadFrequently: true});
     const colorProbe = document.createElement('span');
@@ -85,16 +88,14 @@
 
     function stopCorrection() {
       pointCorrection = false;
-      colorCorrection.checked = showSplats;
+      colorCorrection.checked = viewMode !== 'points';
       colorError = 'SLURPP colors could not be opened';
     }
 
-    function updateDensity(status, splatFrame) {
-      let message = status;
-      if (!splatFrame) {
-        if (showSplats) message = 'Loading Gaussian splats…';
-        else message = splatError || colorError || (pointCorrection && !correctionActive ? 'Applying SLURPP colors…' : status);
-      }
+    function updateDensity(status, modelFrame) {
+      const message = modelFrame ? status
+        : alternateViews[viewMode]?.loading || viewError || colorError ||
+          (pointCorrection && !correctionActive ? 'Applying SLURPP colors…' : status);
       if (el('density').textContent !== message) el('density').textContent = message;
     }
 
@@ -107,13 +108,16 @@
       return inspectorLoad;
     }
 
-    function chooseView(useSplats, message = '') {
-      showSplats = useSplats;
-      splatError = message;
-      splatMode.setAttribute('aria-pressed', String(useSplats));
-      pointMode.setAttribute('aria-pressed', String(!useSplats));
-      colorCorrection.disabled = useSplats;
-      colorCorrection.checked = useSplats || pointCorrection;
+    function chooseView(mode, message = '') {
+      viewMode = mode;
+      viewError = message;
+      const usePoints = mode === 'points';
+      pointMode.setAttribute('aria-pressed', String(usePoints));
+      for (const [key, model] of Object.entries(alternateViews)) {
+        model.button.setAttribute('aria-pressed', String(key === mode));
+      }
+      colorCorrection.disabled = !usePoints;
+      colorCorrection.checked = !usePoints || pointCorrection;
       redraw('map');
     }
 
@@ -226,7 +230,7 @@
 
       const base = createCloud(positions, colors, ids);
       const tiles = data.tiles ? window.createCoralTiles(data, createCloud, setCorrectedColors, disposeCloud, redraw) : null;
-      return (width, height, ratio, view, axes, scale, cx, cy, palette, splatFrame = null) => {
+      return (width, height, ratio, view, axes, scale, cx, cy, palette, modelFrame = null) => {
         if (gl.isContextLost()) return null;
         if (surface.width !== width || surface.height !== height) {
           surface.width = width;
@@ -247,9 +251,9 @@
           gl.uniform1i(uniform.picking, 1);
           gl.uniform1f(uniform.diameter, diameter);
           gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-          if (splatFrame?.markerCenters?.length === data.instances.length) {
+          if (modelFrame?.markerCenters?.length === data.instances.length) {
             data.instances.forEach((coral, index) => {
-              const anchor = splatFrame.markerCenters[index];
+              const anchor = modelFrame.markerCenters[index];
               const offset = anchor.map((value, axis) => value - coral.center[axis]);
               drawCloud(base, coral.start, coral.count, false, offset);
             });
@@ -261,7 +265,7 @@
           return pixel[3] ? pixel[0] : 0;
         }
 
-        if (splatFrame) return {hit};
+        if (modelFrame) return {hit};
         gl.uniform1f(uniform.diameter, diameter);
         gl.uniform1i(uniform.picking, 0);
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -307,25 +311,26 @@
           const q = p.map((v, i) => v - view.center[i]);
           return [(cx + scale * dot(q, right)) / ratio, (cy - scale * dot(q, up)) / ratio];
         };
-        let splatFrame;
-        if (isMap && showSplats && splats && corrected) {
-          splatFrame = splats(width, height, view.center, axes, scale, cx, cy);
-          if (!splatFrame) {
-            splats = null;
-            chooseView(false, 'Splats could not be rendered. Try switching back to Splats.');
+        const model = isMap ? alternateViews[viewMode] : null;
+        let modelFrame;
+        if (model?.renderer && corrected) {
+          modelFrame = model.renderer(width, height, view.center, axes, scale, cx, cy);
+          if (!modelFrame) {
+            model.renderer = null;
+            chooseView('points', `${model.button.textContent} could not be rendered. Try switching views again.`);
           }
         }
-        const glFrame = splatFrame ? null : gpu?.(width, height, ratio, view, axes, scale, cx, cy, palette);
-        const frame = splatFrame ?? glFrame;
+        const glFrame = modelFrame ? null : gpu?.(width, height, ratio, view, axes, scale, cx, cy, palette);
+        const frame = modelFrame ?? glFrame;
         if (isMap) {
-          updateCorrection(Boolean(splatFrame) || (glFrame?.corrected ?? Boolean(pointCorrection && corrected)));
-          updateDensity(frame?.status ?? 'Overview · WebGL is required for tiled detail', splatFrame);
+          updateCorrection(Boolean(modelFrame) || (glFrame?.corrected ?? Boolean(pointCorrection && corrected)));
+          updateDensity(frame?.status ?? 'Overview · WebGL is required for tiled detail', modelFrame);
         }
         const hit = (x, y) => {
           const u = Math.round(x * ratio);
           const v = Math.round(y * ratio);
           if (u < 0 || u >= width || v < 0 || v >= height) return 0;
-          if (splatFrame) return gpu?.(width, height, ratio, view, axes, scale, cx, cy, palette, splatFrame)?.hit(u, v) ?? 0;
+          if (modelFrame) return gpu?.(width, height, ratio, view, axes, scale, cx, cy, palette, modelFrame)?.hit(u, v) ?? 0;
           return glFrame ? glFrame.hit(u, v) : targets[v * width + u];
         };
         if (frame) {
@@ -655,7 +660,7 @@
     colorCorrection.addEventListener('change', async () => {
       pointCorrection = colorCorrection.checked;
       colorError = '';
-      splatError = '';
+      viewError = '';
       redraw('map');
       if (!pointCorrection || corrected) return;
       try {
@@ -668,26 +673,27 @@
       }
     });
     pointMode.disabled = false;
-    splatMode.disabled = false;
-    pointMode.addEventListener('click', () => chooseView(false));
-    splatMode.addEventListener('click', async () => {
-      if (showSplats) return;
-      chooseView(true);
-      try {
-        if (!splats && !splatLoad) {
-          splatLoad = window.createCoralSplats(() => redraw('map')).then(renderer => { splats = renderer; })
-            .finally(() => { splatLoad = null; });
+    pointMode.addEventListener('click', () => chooseView('points'));
+    for (const [mode, model] of Object.entries(alternateViews)) {
+      model.button.disabled = false;
+      model.button.addEventListener('click', async () => {
+        if (viewMode === mode) return;
+        chooseView(mode);
+        try {
+          if (!model.renderer && !model.pending) {
+            model.pending = model.create(() => redraw('map')).then(renderer => { model.renderer = renderer; })
+              .finally(() => { model.pending = null; });
+          }
+          await Promise.all([model.pending, loadInspector()]);
+        } catch (error) {
+          const message = error.message.endsWith('WebGL 2') ? error.message : model.openError;
+          if (viewMode === mode) chooseView('points', message);
+          console.warn(error.message);
+        } finally {
+          redraw('map');
         }
-        await Promise.all([splatLoad, loadInspector()]);
-      } catch (error) {
-        const message = error.message === 'Splats require WebGL 2' ? error.message
-          : 'Gaussian splats could not be opened.';
-        if (showSplats) chooseView(false, message);
-        console.warn(error.message);
-      } finally {
-        redraw('map');
-      }
-    });
+      });
+    }
     selector.disabled = false;
     if (data.transect?.length) {
       el('navigation').hidden = false;
