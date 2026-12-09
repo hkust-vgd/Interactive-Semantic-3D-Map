@@ -59,7 +59,7 @@
   }
   window.loadCorrectedColors = loadCorrectedColors;
   window.loadCoralSplatData = (key = 'splats') => loadBytes(key, '?v=3');
-  window.loadCoralMeshData = (key = 'mesh') => loadBytes(key, '?v=4');
+  window.loadCoralMeshData = (key = 'mesh-compact') => loadBytes(key, '?v=5');
 
   window.createCoralTiles = (data, createCloud, setCorrectedColors, disposeCloud, redraw) => {
     const detailLimit = data.sectionPointLimit ?? 14_000_000;

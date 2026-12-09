@@ -48,27 +48,46 @@
     return program;
   }
 
-  function upload(gl, bytes, info) {
-    const {vertices, triangles, offset = 0} = info;
-    const indexOffset = offset + vertices * vertexSize;
+  async function loadDecoder() {
+    if (!window.MeshoptDecoder) {
+      const script = document.createElement('script');
+      try {
+        await new Promise((resolve, reject) => {
+          script.src = 'vendor/meshopt-decoder.js?v=5';
+          script.onload = resolve;
+          script.onerror = () => reject(new Error('The mesh decoder could not be loaded'));
+          document.head.append(script);
+        });
+      } finally {
+        script.remove();
+      }
+    }
+    const decoder = window.MeshoptDecoder;
+    if (!decoder?.supported) throw new Error('Mesh requires WebAssembly');
+    await decoder.ready;
+    return decoder;
+  }
+
+  function upload(gl, decoder, bytes, info) {
+    const {vertices, triangles, vertexBytes, indexBytes, offset = 0} = info;
+    const indexOffset = offset + vertexBytes;
     const elements = triangles * 3;
-    if (![vertices, triangles, offset].every(Number.isInteger) || vertices < 3 || triangles < 1 ||
-        offset < 0 || offset % 4 || indexOffset + elements * 4 > bytes.byteLength) {
+    if (![vertices, triangles, vertexBytes, indexBytes, offset].every(Number.isInteger) || vertices < 3 ||
+        triangles < 1 || vertexBytes < 1 || indexBytes < 1 || offset < 0 || indexOffset + indexBytes > bytes.byteLength) {
       throw new Error('Incomplete mesh section');
     }
-    const indices = new Uint32Array(bytes, indexOffset, elements);
-    let index = 0;
-    for (let i = 0; i < indices.length; i++) {
-      index = (index + indices[i]) >>> 0;
-      if (index >= vertices) throw new Error('Invalid mesh index');
-      indices[i] = index;
-    }
+    const packedVertices = new Uint8Array(bytes, offset, vertexBytes);
+    const packedIndices = new Uint8Array(bytes, indexOffset, indexBytes);
+    const points = new Uint8Array(vertices * vertexSize);
+    const indices = new Uint8Array(elements * 4);
+    decoder.decodeVertexBuffer(points, vertices, vertexSize, packedVertices);
+    decoder.decodeIndexBuffer(indices, elements, 4, packedIndices);
     const vao = gl.createVertexArray();
     const vertexBuffer = gl.createBuffer();
     const indexBuffer = gl.createBuffer();
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(bytes, offset, vertices * vertexSize), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, points, gl.STATIC_DRAW);
     for (const [location, type, normalized, fieldOffset] of [
       [0, gl.UNSIGNED_SHORT, false, 0], [1, gl.BYTE, true, 6], [2, gl.UNSIGNED_BYTE, true, 9],
     ]) {
@@ -81,12 +100,12 @@
     return {vao, vertexBuffer, indexBuffer, triangles, elements};
   }
 
-  function streamSections(gl, bytes, index, redraw) {
+  function streamSections(gl, decoder, bytes, index, redraw) {
     const sections = index.map(section => ({
       ...section,
       midpoint: section.low.map((value, axis) => (value + section.high[axis]) / 2),
       half: section.low.map((value, axis) => (section.high[axis] - value) / 2),
-      coarse: upload(gl, bytes, section.overview),
+      coarse: upload(gl, decoder, bytes, section.overview),
     }));
     const mobile = matchMedia('(pointer: coarse)').matches;
     const detailLimit = mobile ? 720_000 : 930_000;
@@ -97,14 +116,15 @@
     let cachedTriangles = 0;
 
     function load(section) {
-      const {key, vertices, triangles} = section;
+      const {key, vertices, triangles, vertexBytes, indexBytes} = section;
       pending.add(key);
       window.loadCoralMeshData(key).then(({bytes, metadata}) => {
         if (metadata?.vertices !== vertices || metadata?.triangles !== triangles ||
-            bytes.byteLength !== vertices * vertexSize + triangles * 12) {
+            metadata?.vertexBytes !== vertexBytes || metadata?.indexBytes !== indexBytes ||
+            bytes.byteLength !== vertexBytes + indexBytes) {
           throw new Error(`Incomplete mesh section ${key}`);
         }
-        cache.set(key, upload(gl, bytes, metadata));
+        cache.set(key, upload(gl, decoder, bytes, metadata));
         cachedTriangles += triangles;
       }).catch(error => {
         failed.add(key);
@@ -134,11 +154,12 @@
 
       const wanted = new Set();
       if (halfWidth < 5.5) {
-        let triangles = 0;
+        let triangles = visible.reduce((sum, {section}) => sum + section.coarse.triangles, 0);
         for (const {section} of [...visible].sort((a, b) => a.distance - b.distance)) {
-          if (triangles && triangles + section.triangles > detailLimit) continue;
+          const added = section.triangles - section.coarse.triangles;
+          if (triangles + added > detailLimit) continue;
           wanted.add(section.key);
-          triangles += section.triangles;
+          triangles += added;
           if (cache.has(section.key)) {
             const item = cache.get(section.key);
             cache.delete(section.key);
@@ -175,10 +196,10 @@
     const gl = surface.getContext('webgl2', {antialias: false, preserveDrawingBuffer: true});
     if (!gl) throw new Error('Mesh requires WebGL 2');
     const program = link(gl);
-    const {bytes, metadata} = await window.loadCoralMeshData();
+    const [decoder, {bytes, metadata}] = await Promise.all([loadDecoder(), window.loadCoralMeshData()]);
     if (!metadata?.sections?.length) throw new Error('The mesh section index is missing');
-    const {positionLow, positionStep, sections} = metadata;
-    const tiling = streamSections(gl, bytes, sections, redraw);
+    const {positionLow, positionStep, sections, markerCenters} = metadata;
+    const tiling = streamSections(gl, decoder, bytes, sections, redraw);
     const uniforms = Object.fromEntries(['positionLow', 'positionStep', 'center', 'right', 'up', 'front',
       'screen', 'depthScale', 'light'].map(name => [name, gl.getUniformLocation(program, name)]));
     gl.useProgram(program);
@@ -210,7 +231,7 @@
         gl.drawElements(gl.TRIANGLES, item.elements, gl.UNSIGNED_INT, 0);
         triangles += item.triangles;
       }
-      return {surface, status: `${status} · ${triangles.toLocaleString()} triangles · SLURPP colors`};
+      return {surface, markerCenters, status: `${status} · ${triangles.toLocaleString()} triangles · SLURPP colors`};
     };
   };
 })();
